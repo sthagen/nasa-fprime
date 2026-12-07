@@ -37,6 +37,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <limits>
+
 #include <Svc/Ccsds/CfdpManager/CfdpManager.hpp>
 #include <Svc/Ccsds/CfdpManager/Channel.hpp>
 #include <Svc/Ccsds/CfdpManager/Chunk.hpp>
@@ -256,6 +258,15 @@ void Transaction::sTick(I32* cont /* unused */) {
     bool should_recycle = this->m_flags.com.inactivity_fired && (!pending_send || retries_exhausted);
 
     if (should_recycle) {
+        // A transaction that reaches this point in HOLD was already finished. One that timed out
+        // while still waiting on the peer (S2 waiting for the EOF-ACK or the FIN) was not, so finish
+        // it first. Recycling alone returns the object to the free pool without the transmit-side
+        // completion work: the commanded-transfer slot, the playback count, the failure event, the
+        // fileDoneOut notification and the retention handling.
+        if (this->m_state != TxnState::TXN_STATE_HOLD) {
+            this->m_engine->finishTransaction(this, true);
+        }
+
         // the transaction is now recyclable - this means we will
         // no longer have a record of this transaction seq.  If the sender
         // wakes up or if the network delivers severely delayed PDUs at
@@ -274,8 +285,10 @@ void Transaction::sTickNak(I32* cont) {
     bool nakProcessed = false;
     Status::T status;
 
-    // Only Class 2 transactions should process NAKs
-    if (this->m_txn_class == Cfdp::Class::CLASS_2) {
+    // Only live Class 2 transactions should process NAKs. A finished transaction (HOLD) is
+    // only waiting on its inactivity timer to be recycled and has nothing left to resend;
+    // it may also never have been assigned a chunk list if it finished while still on PEND.
+    if (this->m_txn_class == Cfdp::Class::CLASS_2 && this->m_state != TxnState::TXN_STATE_HOLD) {
         status = this->sCheckAndRespondNak(&nakProcessed);
         if ((status == Cfdp::Status::SUCCESS) && nakProcessed) {
             *cont = 1;  // cause dispatcher to re-enter this scheduler cycle
@@ -344,7 +357,14 @@ Status::T Transaction::sSendFileData(FileSize foffs, FileSize bytes_to_read, U8 
 
     // Create File Data PDU
     FileDataPdu fdPdu;
-    Cfdp::PduDirection direction = PduDirection::DIRECTION_TOWARD_RECEIVER;
+    const Cfdp::PduDirection direction = PduDirection::DIRECTION_TOWARD_RECEIVER;
+    const EntityId sourceEid = this->m_cfdpManager->getLocalEidParam();
+    const TransactionSeq seqNum = this->m_history->seq_num;
+    const EntityId destEid = this->m_history->peer_eid;
+
+    // Initialize the header first: the PDU overhead depends on the encoded width of the
+    // entity IDs and sequence number, so the capacity must be computed from the real values
+    fdPdu.initialize(direction, this->getClass(), sourceEid, seqNum, destEid, foffs, 0, nullptr);
 
     // Calculate maximum data size we can send, accounting for PDU overhead
     U32 maxDataCapacity = fdPdu.getMaxFileDataSize();
@@ -375,6 +395,14 @@ Status::T Transaction::sSendFileData(FileSize foffs, FileSize bytes_to_read, U8 
         Os::File::Status fileStatus = this->m_fd.read(fileDataBuffer, actual_bytes, Os::File::WaitType::WAIT);
         if (fileStatus != Os::File::OP_OK) {
             status = Cfdp::Status::ERROR;
+        } else if ((actual_bytes == 0) && (max_data_bytes > 0)) {
+            // The read succeeded but returned nothing before the size captured when the transfer
+            // started: the source file was truncated while it was being sent. Retrying would read
+            // 0 bytes forever and never advance, so fail instead of sending an empty File Data PDU.
+            this->m_cfdpManager->log_WARNING_LO_TxFileShortRead(
+                this->getClass(), this->m_history->src_eid, this->m_history->seq_num,
+                this->m_history->fnames.src_filename, foffs, this->m_fsize);
+            status = Cfdp::Status::ERROR;
         }
     }
 
@@ -386,13 +414,13 @@ Status::T Transaction::sSendFileData(FileSize foffs, FileSize bytes_to_read, U8 
         this->m_state_data.send.cached_pos += static_cast<FileSize>(actual_bytes);
 
         fdPdu.initialize(direction,
-                         this->getClass(),                         // transmission mode
-                         this->m_cfdpManager->getLocalEidParam(),  // source EID
-                         this->m_history->seq_num,                 // transaction sequence number
-                         this->m_history->peer_eid,                // destination EID
-                         foffs,                                    // file offset
-                         static_cast<U16>(actual_bytes),           // data size
-                         fileDataBuffer                            // data pointer
+                         this->getClass(),                // transmission mode
+                         sourceEid,                       // source EID
+                         seqNum,                          // transaction sequence number
+                         destEid,                         // destination EID
+                         foffs,                           // file offset
+                         static_cast<U16>(actual_bytes),  // data size
+                         fileDataBuffer                   // data pointer
         );
 
         status = this->m_engine->sendFd(this, fdPdu);
@@ -461,6 +489,10 @@ Status::T Transaction::sCheckAndRespondNak(bool* nakProcessed) {
         } else {
             if (sret == Cfdp::Status::SUCCESS) {
                 this->m_flags.tx.md_need_send = false;
+            } else {
+                // Throttle limit or buffer exhaustion - keep md_need_send, retry next cycle
+                // Set m_currentTxn to break the cycleTx loop (or tick loop) for this cycle
+                this->m_chan->setCurrentTxn(this);
             }
             // On SUCCESS or SEND_PDU_NO_BUF_AVAIL_ERROR (throttled, retry next cycle),
             // mark nak processed to keep caller from sending file data this cycle
@@ -471,7 +503,14 @@ Status::T Transaction::sCheckAndRespondNak(bool* nakProcessed) {
         chunk = this->m_chunks->chunks.getFirstChunk();
         if (chunk != nullptr) {
             ret = this->sSendFileData(chunk->offset, chunk->size, 0, &bytes_processed);
-            if (ret != Cfdp::Status::SUCCESS) {
+            if (ret == Cfdp::Status::SEND_PDU_NO_BUF_AVAIL_ERROR) {
+                // Throttle limit or buffer exhaustion is transient, not a NAK response failure.
+                // The chunk stays on the list and is retried next cycle; set m_currentTxn to
+                // break the cycleTx loop (or tick loop) for this cycle
+                this->m_chan->setCurrentTxn(this);
+                *nakProcessed = true;  // nak pending, so don't send filedata
+                ret = Cfdp::Status::SUCCESS;
+            } else if (ret != Cfdp::Status::SUCCESS) {
                 // error occurred
                 ret = Cfdp::Status::ERROR;  // error occurred
             } else if (bytes_processed > 0) {
@@ -519,21 +558,37 @@ void Transaction::sSubstateSendMetadata() {
         }
 
         if (success) {
-            FwSizeType file_size;
+            FwSizeType file_size = 0;
             fileStatus = this->m_fd.size(file_size);
-            this->m_fsize = static_cast<FileSize>(file_size);
             if (fileStatus != Os::File::Status::OP_OK) {
                 this->m_cfdpManager->log_WARNING_LO_TxFileSeekFailed(this->getClass(), this->m_history->src_eid,
                                                                      this->m_history->seq_num, fileStatus);
                 this->m_cfdpManager->incrementFaultFileSeek(this->m_chan_num);
                 success = false;
-            } else if (this->m_fsize == 0) {
-                // Zero-length file - fail transaction gracefully instead of asserting
-                this->m_cfdpManager->log_WARNING_LO_TxZeroLengthFile(this->getClass(), this->m_history->src_eid,
-                                                                     this->m_history->seq_num,
-                                                                     this->m_history->fnames.src_filename);
+            } else if (file_size > static_cast<FwSizeType>(std::numeric_limits<FileSize>::max())) {
+                // The source is larger than the configured Cfdp::FileSize can represent. Narrowing it with a
+                // static_cast would silently truncate the transfer to a wrapped-around prefix, report that
+                // prefix as a completed file, and - under DELETE retention - remove the complete original.
+                // Fail the transaction here, before any PDU or completion event.
+                this->m_cfdpManager->log_WARNING_HI_TxFileTooLarge(
+                    this->getClass(), this->m_history->src_eid, this->m_history->seq_num,
+                    this->m_history->fnames.src_filename, static_cast<U64>(file_size),
+                    static_cast<U64>(std::numeric_limits<FileSize>::max()));
                 this->m_cfdpManager->incrementFaultFileSizeMismatch(this->m_chan_num);
+                // Save the file: a failed transfer of a polled file is otherwise moved to fail_dir or
+                // deleted, and this source cannot be transferred until an operator intervenes.
+                this->m_keep = Cfdp::Keep::KEEP;
                 success = false;
+            } else {
+                this->m_fsize = static_cast<FileSize>(file_size);
+                if (this->m_fsize == 0) {
+                    // Zero-length file - fail transaction gracefully instead of asserting
+                    this->m_cfdpManager->log_WARNING_LO_TxZeroLengthFile(this->getClass(), this->m_history->src_eid,
+                                                                         this->m_history->seq_num,
+                                                                         this->m_history->fnames.src_filename);
+                    this->m_cfdpManager->incrementFaultFileSizeMismatch(this->m_chan_num);
+                    success = false;
+                }
             }
         }
     }
@@ -553,9 +608,12 @@ void Transaction::sSubstateSendMetadata() {
                 this->getClass(), this->m_history->seq_num, this->m_history->src_eid,
                 this->m_history->fnames.src_filename, this->m_history->peer_eid, this->m_history->fnames.dst_filename,
                 static_cast<U32>(this->m_fsize));
+        } else {
+            /* status==Cfdp::Status::SEND_PDU_NO_BUF_AVAIL_ERROR, the send buffer is throttled;
+               leave success==true and retry the metadata send on the next cycle. Set m_currentTxn
+               to break the cycleTx loop for this cycle */
+            this->m_chan->setCurrentTxn(this);
         }
-        /* if status==Cfdp::Status::SEND_PDU_NO_BUF_AVAIL_ERROR, then the send buffer is throttled;
-           leave success==true and retry the metadata send on the next cycle */
     }
 
     if (!success) {
@@ -575,6 +633,14 @@ Status::T Transaction::sSendFinAck() {
 }
 
 void Transaction::s2EarlyFin(const Fw::Buffer& buffer) {
+    // Parse the FIN before committing any state. A malformed FIN must leave the transaction in its
+    // current sub-state; moving to CLOSEOUT_SYNC (which has no transmit handler) without finishing
+    // the transaction would leave it on TXA where cycleTxFirstActive could never make progress.
+    FinPdu fin;
+    if (!this->s2DeserializeFin(buffer, fin)) {
+        return;
+    }
+
     // received early fin, so just cancel
     this->m_cfdpManager->log_WARNING_LO_TxEarlyFinReceived(this->getClass(), this->m_history->src_eid,
                                                            this->m_history->seq_num);
@@ -583,12 +649,17 @@ void Transaction::s2EarlyFin(const Fw::Buffer& buffer) {
     this->m_state_data.send.sub_state = TxSubState::TX_SUB_STATE_CLOSEOUT_SYNC;
 
     // otherwise do normal fin processing
-    this->s2Fin(buffer);
+    this->s2HandleFin(fin);
 }
 
 void Transaction::s2Fin(const Fw::Buffer& buffer) {
-    // Deserialize FIN PDU from buffer
     FinPdu fin;
+    if (this->s2DeserializeFin(buffer, fin)) {
+        this->s2HandleFin(fin);
+    }
+}
+
+bool Transaction::s2DeserializeFin(const Fw::Buffer& buffer, FinPdu& fin) {
     // const_cast: Fw::SerialBuffer requires non-const U8* even for deserialization (read-only)
     Fw::SerialBuffer sb(const_cast<U8*>(buffer.getData()), buffer.getSize());
     sb.setBuffLen(buffer.getSize());
@@ -598,9 +669,12 @@ void Transaction::s2Fin(const Fw::Buffer& buffer) {
         // Bad FIN PDU
         this->m_cfdpManager->log_WARNING_LO_FailFinPduDeserialization(this->getChannelId(),
                                                                       static_cast<I32>(deserStatus));
-        return;
+        return false;
     }
+    return true;
+}
 
+void Transaction::s2HandleFin(const FinPdu& fin) {
     if (!this->m_engine->recvFin(this, fin)) {
         // Always set flag to send FIN-ACK, even if it is a retransmit
         this->m_flags.tx.send_fin_ack = true;

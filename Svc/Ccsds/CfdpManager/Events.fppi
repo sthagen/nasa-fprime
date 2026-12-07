@@ -182,6 +182,18 @@ event RxFileCreateFailed(
     severity warning low \
     format "RX class {} transaction {}:{} failed to create file {}, error={}"
 
+@ Destination path in a received Metadata PDU was rejected by the channel's rx_dir sandbox
+event RxDestPathRejected(
+    channelId: U8 @< CFDP channel number
+    srcEid: U32 @< Source entity ID
+    seqNum: U32 @< Transaction sequence number
+    filename: string size MaxFilePathSize @< Destination path that was rejected
+    rxDir: string size MaxFilePathSize @< Configured receive sandbox directory
+    reason: Cfdp.RxDestPathRejectReason @< Why the path was rejected
+) \
+    severity warning high \
+    format "RX transaction {}:{}:{} rejected destination path {} for receive directory {}: {}"
+
 event RxCrcMismatch(
     cfdpClass: Cfdp.Class @< CFDP class
     srcEid: U32 @< Source entity ID
@@ -288,6 +300,26 @@ event RxEofMdSizeMismatch(
     severity warning low \
     format "RX class {} transaction {}:{} EOF/metadata size mismatch: metadata={}, EOF={}"
 
+event RxFileTooLarge(
+    channelId: U8 @< CFDP channel number
+    srcEid: U32 @< Source entity ID
+    seqNum: U32 @< Transaction sequence number
+    mdSize: U32 @< File size declared by the metadata PDU
+    limit: U32 @< Largest receive file size accepted (MaxRxFileSize)
+) \
+    severity warning low \
+    format "RX transaction {}:{}:{} metadata declares file size {}, above the receive limit {}"
+
+event RxDataPastMdSize(
+    cfdpClass: Cfdp.Class @< CFDP class
+    srcEid: U32 @< Source entity ID
+    seqNum: U32 @< Transaction sequence number
+    receivedEnd: U32 @< Highest offset + length of file data received before the metadata PDU
+    mdSize: U32 @< File size declared by the metadata PDU
+) \
+    severity warning low \
+    format "RX class {} transaction {}:{} file data received before metadata extends to {}, past the declared file size {}"
+
 event RxFileRenameFailed(
     cfdpClass: Cfdp.Class @< CFDP class
     srcEid: U32 @< Source entity ID
@@ -352,6 +384,17 @@ event TxZeroLengthFile(
     severity warning low \
     format "TX class {} transaction {}:{} cannot transfer zero-length file {}"
 
+event TxFileTooLarge(
+    cfdpClass: Cfdp.Class @< CFDP class
+    srcEid: U32 @< Source entity ID
+    seqNum: U32 @< Transaction sequence number
+    filename: string size MaxFilePathSize @< Oversized source file
+    fileSize: U64 @< Actual source size in bytes
+    maxSize: U64 @< Maximum size representable in the configured Cfdp.FileSize type
+) \
+    severity warning high \
+    format "TX class {} transaction {}:{} cannot transfer file {}: size {} bytes exceeds CFDP FileSize max {}"
+
 event TxFileOpenFailed(
     cfdpClass: Cfdp.Class @< CFDP class
     srcEid: U32 @< Source entity ID
@@ -361,6 +404,17 @@ event TxFileOpenFailed(
 ) \
     severity warning low \
     format "TX class {} transaction {}:{} failed to open file {}, error={}"
+
+event TxFileShortRead(
+    cfdpClass: Cfdp.Class @< CFDP class
+    srcEid: U32 @< Source entity ID
+    seqNum: U32 @< Transaction sequence number
+    filename: string size MaxFilePathSize @< Source file being sent
+    offset: U32 @< File offset where the read returned no data
+    fileSize: U32 @< File size when the transfer started
+) \
+    severity warning low \
+    format "TX class {} transaction {}:{} source file {} ended at offset {}, before its starting size {}; transfer failed"
 
 event TxFileSeekFailed(
     cfdpClass: Cfdp.Class @< CFDP class
@@ -541,6 +595,28 @@ event PlaybackDirReadFailed(
 ) \
     severity warning low \
     format "Failed to read from playback directory {}, error={}"
+
+@ Lengths precede the path so a truncated text log keeps the numbers. The entry
+@ is read into a MaxFilePathSize buffer, so length is a lower bound for longer names.
+event PlaybackSourcePathTooLong(
+    length: FwSizeType @< Length of the combined <directory>/<entry> source path
+    maxLength: FwSizeType @< Maximum file path length (MaxFilePathSize)
+    directory: string size MaxFilePathSize @< Playback source directory
+    $entry: string size MaxFilePathSize @< Directory entry that was skipped
+) \
+    severity warning low \
+    format "Source path length {} exceeds maximum {}, skipped playback entry {}/{}"
+
+@ Lengths precede the path so a truncated text log keeps the numbers. The entry
+@ is read into a MaxFilePathSize buffer, so length is a lower bound for longer names.
+event PlaybackDestinationPathTooLong(
+    length: FwSizeType @< Length of the combined <directory>/<entry> destination path
+    maxLength: FwSizeType @< Maximum file path length (MaxFilePathSize)
+    directory: string size MaxFilePathSize @< Playback destination directory
+    $entry: string size MaxFilePathSize @< Directory entry that was skipped
+) \
+    severity warning low \
+    format "Destination path length {} exceeds maximum {}, skipped playback entry {}/{}"
 
 event ResetFreedTransaction severity diagnostic \
     format "Attempt to reset a transaction that has already been freed"

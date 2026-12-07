@@ -68,6 +68,9 @@ class CfdpManagerTester final : public CfdpManagerGTestBase {
     //! Test generating a NAK PDU
     void testNakPdu();
 
+    //! Test parsing NAK PDUs whose segment request count is at or above NakMaxSegments
+    void testNakPduSegmentCountLimit();
+
   private:
     // ----------------------------------------------------------------------
     // Helper functions
@@ -341,6 +344,9 @@ class CfdpManagerTester final : public CfdpManagerGTestBase {
     //! Test nominal Class 1 TX file transfer
     void testClass1TxNominal();
 
+    //! Test Class 1 TX File Data PDU sizing with multi-byte entity IDs and a non-binding chunk size
+    void testClass1TxWideEidFileDataPduSizing();
+
     //! Test nominal Class 2 TX file transfer
     void testClass2TxNominal();
 
@@ -349,6 +355,53 @@ class CfdpManagerTester final : public CfdpManagerGTestBase {
 
     //! Test stateless FIN-ACK for a retransmitted FIN on an already-recycled TX transaction
     void testClass2TxLateFinAck();
+
+    //! Regression: an early FIN for a Class 2 downlink still waiting on
+    //! PEND must not leave a HOLD transaction on PEND and hang cycleTxFirstActive.
+    void testClass2TxQueuedEarlyFinNoHang();
+
+    //! Regression: ABANDON_TRANSACTION of a downlink still waiting on
+    //! PEND must not leave a HOLD transaction on PEND and hang cycleTxFirstActive.
+    void testClass2TxQueuedAbandonNoHang();
+
+    //! Regression: a Class 2 downlink that times out waiting for the peer releases its
+    //! commanded-transfer slot and is reported as a failed transfer.
+    void testClass2TxInactivityReleasesCommandedSlot();
+
+    //! Regression: a port-initiated Class 2 downlink that times out reports the failure
+    //! on fileDoneOut.
+    void testClass2TxInactivityNotifiesPortRequester();
+
+    //! Regression: a playback child that times out is removed from the playback's
+    //! outstanding-transaction count.
+    void testClass2TxInactivityReleasesPlaybackCount();
+
+    //! A transaction already finished and in HOLD is recycled without repeating its
+    //! completion work.
+    void testClass2TxHoldRecycleDoesNotFinishTwice();
+
+    //! Time out a Class 2 sender that is waiting for the peer after EOF
+    void expireWaitingClass2Tx(Transaction* txn);
+
+    //! Regression: a malformed early FIN must not leave an active downlink in
+    //! CLOSEOUT_SYNC on TXA and hang cycleTxFirstActive.
+    void testClass2TxMalformedEarlyFinNoSpin();
+
+    //! Regression: a throttled Metadata resend in response to a NAK must yield the cycle.
+    void testClass2TxThrottledNakMetadataYields();
+
+    //! Regression: a throttled FileData resend in response to a NAK must be retried, not fail the downlink.
+    void testClass2TxThrottledNakChunkRetries();
+
+    //! Regression: a throttled initial Metadata send must yield the cycle.
+    void testClass2TxThrottledInitialMetadataYields();
+
+    //! Regression: with one PDU per cycle, a multi-file playback's next file must yield on a
+    //! throttled first Metadata send.
+    void testPlaybackThrottledMetadataYields();
+
+    //! A TXA transaction whose dispatch makes no progress must be failed, not dispatched forever.
+    void testTxCycleNoProgressFailsTransaction();
 
     //! Test nominal Class 1 RX file transfer
     void testClass1RxNominal();
@@ -370,6 +423,17 @@ class CfdpManagerTester final : public CfdpManagerGTestBase {
 
     //! Test Class 2 RX rejection of a FileData PDU whose offset and length overflow the offset space
     void testClass2RxFileDataOffsetOverflow();
+
+    //! Test Class 2 RX rejection of metadata declaring a size below FileData already received
+    void testClass2RxDataBeforeMdPastDeclaredSize();
+
+    //! Test Class 2 RX acceptance of FileData before metadata ending exactly at the declared size
+    void testClass2RxDataBeforeMdAtDeclaredSize();
+
+    //! Test a downlink whose source file is truncated mid-transfer fails instead of stalling
+    void testClass1TxSourceTruncated();
+    void testClass2TxSourceTruncated();
+    void runTxSourceTruncatedCase(Cfdp::Class::T cfdpClass, const char* srcFile);
 
     //! Test Class 2 RX handling of a truncated FileData PDU followed by a scheduler tick
     void testClass2RxTruncatedFileDataCrcSpin();
@@ -393,6 +457,16 @@ class CfdpManagerTester final : public CfdpManagerGTestBase {
 
     //! Test SendFile command with nonexistent file
     void testSendFileNonExistent();
+
+    //! Test SendFile command with a source larger than Cfdp::FileSize can represent:
+    //! refused before any PDU, and not removed under DELETE retention
+    void testSendFileTooLarge();
+
+    //! Test SendFile command with a source of exactly the maximum representable size
+    void testSendFileMaxRepresentableSize();
+
+    //! Test that an oversized file in a polled directory is refused and left in place
+    void testPollDirectoryFileTooLarge();
 
     //! Test StopPollDirectory command on inactive directory
     void testStopPollDirNotActive();
@@ -453,6 +527,15 @@ class CfdpManagerTester final : public CfdpManagerGTestBase {
 
     //! Test AbandonTransaction command with invalid channel
     void testAbandonTransactionInvalidChannel();
+
+    //! Regression: a second AbandonTransaction for the same transaction is rejected
+    void testAbandonTransactionTwice();
+
+    //! Regression: AbandonTransaction on a completed commanded downlink is rejected
+    void testAbandonTransactionAfterCompletion();
+
+    //! Regression: AbandonTransaction on a completed playback child is rejected
+    void testAbandonPlaybackTransactionAfterCompletion();
 
     //! Test ResetCounters command for single channel
     void testResetCountersSingleChannel();
@@ -585,8 +668,25 @@ class CfdpManagerTester final : public CfdpManagerGTestBase {
     void testBuffersExhaustedEvent();
     void testChunklistUnavailableEvent();
 
+    // Receive directory (rx_dir)
+    //! Configure channel 0 with the given rx_dir (other fields keep sane test values)
+    void setChannel0RxDir(const char* rxDir);
+    //! Metadata PDU whose destination resolves outside rx_dir is rejected: event, no file, transaction finished
+    void testRxDestPathRejectedEvent();
+    //! Relative destination is resolved inside rx_dir and the transaction proceeds normally
+    void testRxDestPathContained();
+    //! Late Metadata (Class 2, temp file already open) with a destination outside rx_dir fails the transaction
+    void testRxDestPathRejectedLateMetadata();
+    //! rx_dir applies per channel: the same path is refused on a confined channel and accepted on an unrestricted one
+    void testRxDirPerChannel();
+    //! An rx_dir that cannot be resolved rejects every reception on the channel with RX_DIR_UNRESOLVABLE
+    void testRxDirUnresolvable();
+    //! Run one 1 Hz cycle and return the channel's latest faultFileOpen telemetry value
+    U32 latestFaultFileOpen(U8 channelId);
+
     // PDU Deserialization Failure Events
     void testFailPduHeaderDeserializationEvent();
+    void testFailPduHeaderDeserializationUnsupportedVersionEvent();
     void testFailMetadataPduDeserializationEvent();
     void testFailFileDataPduDeserializationEvent();
     void testFailEofPduDeserializationEvent();
@@ -609,6 +709,13 @@ class CfdpManagerTester final : public CfdpManagerGTestBase {
     void testRxEofWithErrorEvent();
     void testRxEofMdSizeMismatchEvent();
     void testRxTransactionLimitReachedEvent();
+
+    //! Stray PDUs that cannot start a transaction release their slot immediately and emit no
+    //! completion event, so a stream of them cannot exhaust the pool
+    void testOrphanPdusDoNotHoldSlots();
+
+    //! Receive transactions are capped at MaxSimultaneousRx so commanded transmit still has slots
+    void testRxCapReservesTxCapacity();
     void testRxInvalidDirectiveCodeEvent();
     void testRxInactivityTimeoutEvent();
     void testRxAckLimitReachedEvent();
@@ -631,6 +738,12 @@ class CfdpManagerTester final : public CfdpManagerGTestBase {
     void testPlaybackDirOpenFailedEvent();
     void testPlaybackDirReadFailedEvent();
     void testPlaybackDirSlotUnavailableEvent();
+    void testPlaybackDirEntrySourcePathTooLong();
+    void testPlaybackDirEntryDestinationPathTooLong();
+
+    // Timer robustness (issue #5890)
+    void testTimerZeroDurationExpiresOnFirstTick();
+    void testZeroInactivityTimerExpiresOnFirstTick();
 
     // Critical Error Path Events
     void testRxWriteFailedEvent();
@@ -667,6 +780,12 @@ class CfdpManagerTester final : public CfdpManagerGTestBase {
 
     //! dataIn_handler: packet descriptor is not FW_PACKET_FILE
     void testDataInWrongDescriptor();
+
+    //! dataIn_handler: FW_PACKET_FILE descriptor with no PDU bytes after it
+    void testDataInDescriptorOnly();
+
+    //! dataIn_handler: FW_PACKET_FILE descriptor plus one PDU byte (truncated header)
+    void testDataInDescriptorPlusOneByte();
 
     //! getPduBuffer: max outgoing PDUs per cycle reached
     void testGetPduBufferMaxOutgoing();
@@ -738,6 +857,14 @@ class CfdpManagerTester final : public CfdpManagerGTestBase {
     void createAndVerifyTestFile(const char* filePath, FwSizeType expectedFileSize, FwSizeType& actualFileSize);
 
     //! Setup TX transaction and verify initial state (command-based)
+    //! Play back a directory holding one over-long and one short entry; exactly one of the
+    //! source (sourceTooLong) or destination path must exceed MaxFilePathSize
+    void runPlaybackPathTooLongCase(const char* srcDir,
+                                    const char* dstDir,
+                                    const char* longEntry,
+                                    const char* shortEntry,
+                                    bool sourceTooLong);
+
     void setupTxTransaction(const char* srcFile,
                             const char* dstFile,
                             U8 channelId,
@@ -767,6 +894,9 @@ class CfdpManagerTester final : public CfdpManagerGTestBase {
 
     //! Wait for transaction to be recycled by inactivity timer
     void waitForTransactionRecycle(U8 channelId, U32 expectedSeqNum);
+
+    //! Abandon a transaction already finished (HOLD) and verify it is rejected without a second finish
+    void abandonFinishedTransaction(U8 channelId, TransactionSeq transactionSeq);
 
     //! Complete Class 2 transaction handshake (EOF-ACK, FIN, FIN-ACK)
     void completeClass2Handshake(U8 channelId, EntityId destEid, U32 expectedSeqNum, Transaction* txn);
@@ -846,6 +976,13 @@ class CfdpManagerTester final : public CfdpManagerGTestBase {
     //! Clean up test file (remove and verify)
     void cleanupTestFile(const char* filePath);
 
+    //! Shared body for the queued-downlink finish regression tests
+    //! @param viaAbandon true to finish via ABANDON_TRANSACTION, false via an uplinked early FIN
+    void queuedTxFinishedNoHang(bool viaAbandon);
+
+    //! Start a Class 2 downlink and leave it on TXA in FILEDATA with one FileData PDU sent
+    void startActiveClass2Tx(const char* srcFile, TransactionSetup& setup);
+
     //! Verify received file matches expected data
     void verifyReceivedFile(const char* filePath, const U8* expectedData, FwSizeType expectedSize);
 
@@ -863,12 +1000,15 @@ class CfdpManagerTester final : public CfdpManagerGTestBase {
     //! Memory allocator for component
     Fw::MallocAllocator m_allocator;
 
+    //! Largest buffer a PDU send may request: a MaxPduSize PDU plus its packet descriptor
+    static constexpr FwSizeType MAX_PDU_BUFFER_SIZE = MaxPduSize + CfdpManager::PACKET_DESCRIPTOR_SIZE;
+
     //! Reusable buffer for allocation handler
-    U8 m_internalDataBuffer[MaxPduSize];
+    U8 m_internalDataBuffer[MAX_PDU_BUFFER_SIZE];
 
     //! Storage for PDU copies (to avoid buffer reuse issues)
     static constexpr FwSizeType MAX_PDU_COPIES = 100;
-    U8 m_pduCopyStorage[MAX_PDU_COPIES][MaxPduSize];
+    U8 m_pduCopyStorage[MAX_PDU_COPIES][MAX_PDU_BUFFER_SIZE];
     FwSizeType m_pduCopyCount;
 
     //! Flag to simulate buffer allocation failure for testing

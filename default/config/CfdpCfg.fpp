@@ -61,8 +61,12 @@ module Svc {
             @      Limits the maximum possible Tx PDU size.
             @
             @ @par Limits:
-            @      Must respect any CCSDS packet size limits on the system.
-            constant MaxPduSize = 1024
+            @      Must respect any CCSDS packet size limits on the system. The default fits the
+            @      stock Svc.ComCcsds downlink without packet spanning: a 1024-byte TM frame leaves
+            @      a 1016-byte data field, minus a minimum idle packet (7), the Space Packet header (6)
+            @      and the packet descriptor CfdpManager prepends (2) = 1001. Recompute it if the frame
+            @      size, the framing or packet spanning changes.
+            constant MaxPduSize = 1001
 
             @ @brief Max NAK segments supported in a NAK PDU
             @
@@ -94,6 +98,17 @@ module Svc {
             @      size of the buffer. A larger size uses more stack but computes faster.
             @      The overall bytes calculated per wakeup is set in the configuration table.
             constant R2CrcChunkSize = 1024
+
+            @ @brief Largest file a receive transaction accepts, in bytes
+            @
+            @ @par Description:
+            @      Before the Metadata PDU arrives, File Data PDUs are accepted only if they
+            @      end at or below this size. A Metadata PDU that declares a larger file fails
+            @      the transaction with a file size error. Values larger than the maximum of
+            @      the FileSize type are treated as that maximum. The default leaves the
+            @      FileSize maximum as the only limit; set it to the largest file a mission
+            @      expects to uplink so temporary files cannot grow past it.
+            constant MaxRxFileSize = 0xFFFFFFFF
 
             @ @brief Max number of simultaneous file receives
             @
